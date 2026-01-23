@@ -118,6 +118,67 @@ def ssim_date_to_csv_date(ssim_date: str, style: str = "iso") -> str:
 # ----------------------------
 
 
+def _parse_offset_minutes(value: str):
+    text = (value or "").strip()
+    if not text:
+        return None
+    m = re.fullmatch(r"([+\\-]?)(\\d{1,4})", text)
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    digits = m.group(2).zfill(4)
+    hours = int(digits[:2])
+    minutes = int(digits[2:])
+    return sign * (hours * 60 + minutes)
+
+
+def _time_to_minutes(value: str):
+    text = re.sub(r"\\D", "", value or "")
+    if len(text) < 3:
+        return None
+    digits = text.zfill(4)[:4]
+    hours = int(digits[:2])
+    minutes = int(digits[2:])
+    return (hours * 60 + minutes) % (24 * 60)
+
+
+def _minutes_to_time(total: int) -> str:
+    total = total % (24 * 60)
+    hours = total // 60
+    minutes = total % 60
+    return f"{hours:02d}{minutes:02d}"
+
+
+DEFAULT_LOCAL_OFFSET = "+0700"
+
+
+def _effective_offset(offset: str):
+    parsed = _parse_offset_minutes(offset)
+    if parsed is None:
+        return _parse_offset_minutes(DEFAULT_LOCAL_OFFSET)
+    # If source says +0000, assume Thailand local time (+0700) per request.
+    if parsed == 0:
+        return _parse_offset_minutes(DEFAULT_LOCAL_OFFSET)
+    return parsed
+
+
+def _utc_to_local_time(utc_time: str, offset: str) -> str:
+    minutes = _time_to_minutes(utc_time)
+    offset_minutes = _effective_offset(offset)
+    if minutes is None or offset_minutes is None:
+        return (utc_time or "").strip()
+    return _minutes_to_time(minutes + offset_minutes)
+
+
+def _local_to_utc_time(local_time: str, offset: str) -> str:
+    minutes = _time_to_minutes(local_time)
+    offset_minutes = _parse_offset_minutes(DEFAULT_LOCAL_OFFSET)
+    if minutes is None or offset_minutes is None:
+        return (local_time or "").strip().zfill(4)[:4]
+    # TH local time -> UTC = local - 7 hours (fixed +0700)
+    return _minutes_to_time(minutes - offset_minutes)
+
+
 def parse_ssim_type3_line(line: str):
     """
     Fixed positions aligned with sample file you provided.
@@ -155,7 +216,7 @@ def parse_ssim_type3_line(line: str):
 
     aircraft = line[72:75].strip()
 
-    # In sample, line number is the last 6 digits
+    # In sample, line number is the last 6 digits (positions 194-199)
     line_no = line[-6:].strip()
     line_no = int(line_no) if line_no.isdigit() else ""
 
@@ -169,17 +230,17 @@ def parse_ssim_type3_line(line: str):
         "End": end,
         "Days": days,
         "Orig": orig,
+        # Import file is already in Thai local time
         "Orig Time 1": orig_t1,
         "Orig Time 2": orig_t2,
-        # keep similar to sample CSV "0"
-        "Orig UTC": orig_utc.replace("+", "").replace("-", ""),
+        "Orig UTC": orig_utc or DEFAULT_LOCAL_OFFSET,
         "Dest": dest,
         "Dest Time 1": dest_t1,
         "Dest Time 2": dest_t2,
-        "Dest UTC": dest_utc.replace("+", "").replace("-", ""),
+        "Dest UTC": dest_utc or DEFAULT_LOCAL_OFFSET,
         "Aircraft": aircraft,
-        "Next Carrier": "",
-        "Next Flight": "",
+        "Next Carrier": line[138:140].strip(),
+        "Next Flight": line[141:145].strip(),
         "Line #": line_no,
     }
 
@@ -206,7 +267,7 @@ def ssim_to_csv(ssim_text: str, date_style_out: str = "iso") -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 # ----------------------------
-# CSV -> SSIM (minimal writer)
+# CSV -> SSIM (writer to match sample pattern)
 # ----------------------------
 
 
@@ -215,10 +276,10 @@ def format_utc(v: str) -> str:
     if not v or v == "0":
         return "+0000"
     # if already like +0700 / -0530
-    if re.fullmatch(r"[+\-]\d{4}", v):
+    if re.fullmatch(r"[+\\-]\\d{4}", v):
         return v
     # if "700" or "0700" -> +0700
-    v = v.zfill(4)
+    v = re.sub(r"\\D", "", v).zfill(4)[:4]
     return f"+{v}"
 
 
@@ -244,28 +305,26 @@ def csv_row_to_ssim_type3(row: pd.Series, seq: int) -> str:
     days = days[:7]
 
     orig = str(row.get("Orig", "")).strip()[:3]
-    dep1 = str(row.get("Orig Time 1", "")).strip().zfill(4)[:4]
-    dep2 = str(row.get("Orig Time 2", "")).strip().zfill(4)[:4]
     orig_utc = format_utc(row.get("Orig UTC", "0"))
+    dep1 = _local_to_utc_time(str(row.get("Orig Time 1", "")).strip(), orig_utc)
+    dep2 = _local_to_utc_time(str(row.get("Orig Time 2", "")).strip(), orig_utc)
 
     dest = str(row.get("Dest", "")).strip()[:3]
-    arr1 = str(row.get("Dest Time 1", "")).strip().zfill(4)[:4]
-    arr2 = str(row.get("Dest Time 2", "")).strip().zfill(4)[:4]
     dest_utc = format_utc(row.get("Dest UTC", "0"))
+    arr1 = _local_to_utc_time(str(row.get("Dest Time 1", "")).strip(), dest_utc)
+    arr2 = _local_to_utc_time(str(row.get("Dest Time 2", "")).strip(), dest_utc)
 
     ac = str(row.get("Aircraft", "")).strip()[:3]
+    onward_carrier = str(row.get("Next Carrier", "")).strip()[:2]
+    onward_flight = str(row.get("Next Flight", "")).strip()[:4]
 
-    # Build line using fixed positions close to sample:
-    # 0: '3'
-    # 2-3 carrier, 6-9 flight, 10-12 ils, 13 'J', 14-20 start, 21-27 end,
-    # 28-34 days, 36-38 orig, 39-42 dep1, 43-46 dep2, 47-51 utc,
-    # 54-56 dest, 57-60 arr1, 61-64 arr2, 65-69 utc, 72-74 ac
+    # Build line using fixed positions matching the sample file (length 200).
     line = [" "] * 200
 
     def put(pos, s):
         for i, ch in enumerate(s):
-            if pos+i < len(line):
-                line[pos+i] = ch
+            if pos + i < len(line):
+                line[pos + i] = ch
 
     put(0, "3")
     put(2, pad(carrier, 2))
@@ -278,15 +337,73 @@ def csv_row_to_ssim_type3(row: pd.Series, seq: int) -> str:
     put(36, pad(orig, 3))
     put(39, pad(dep1, 4))
     put(43, pad(dep2, 4))
-    put(47, pad(orig_utc, 5))
+    # Export = UTC time, always write UTC offset as +0000
+    put(47, pad("+0000", 5))
     put(54, pad(dest, 3))
     put(57, pad(arr1, 4))
     put(61, pad(arr2, 4))
-    put(65, pad(dest_utc, 5))
+    put(65, pad("+0000", 5))
     put(72, pad(ac, 3))
+    # Onward carrier/flight (positions 138-144, flight width 4 right-aligned)
+    # if onward_carrier or onward_flight:
+    #     put(138, pad(onward_carrier, 2))
+    #     put(141, str(onward_flight).rjust(4)[:4]) 
     put(194, str(seq).zfill(6))  # last 6 digits like sample
 
-    return "".join(line).rstrip()  # trim trailing spaces
+    # Keep fixed-width line length so each data block is the same size.
+    return "".join(line)
+
+
+def _zero_line() -> str:
+    return "0" * 200
+
+
+def _build_type1(line_no: int) -> str:
+    line = [" "] * 200
+    text = "1AIRLINE STANDARD SCHEDULE DATA SET"
+    for i, ch in enumerate(text):
+        line[i] = ch
+    # Tail in sample: "001" + line number (6 digits)
+    tail = f"001{str(line_no).zfill(6)}"
+    for i, ch in enumerate(tail):
+        line[191 + i] = ch
+    return "".join(line)
+
+
+def _build_type2(carrier: str, start: str, end: str, issue: str, line_no: int) -> str:
+    line = [" "] * 200
+
+    def put(pos, s):
+        for i, ch in enumerate(s):
+            if pos + i < len(line):
+                line[pos + i] = ch
+
+    put(0, "2")
+    put(1, "U")
+    put(2, pad(carrier, 2))
+    put(10, "W25")
+    put(14, pad(start, 7))
+    put(21, pad(end, 7))
+    put(28, pad(issue, 7))
+    put(71, "PConverted by PAI")
+    tail = f"1802{str(line_no).zfill(6)}"
+    put(190, tail)
+    return "".join(line)
+
+
+def _build_type5(carrier: str, last_type3: int, line_no: int) -> str:
+    line = [" "] * 200
+
+    def put(pos, s):
+        for i, ch in enumerate(s):
+            if pos + i < len(line):
+                line[pos + i] = ch
+
+    put(0, "5")
+    put(2, pad(carrier, 2))
+    tail = f"{str(last_type3).zfill(6)}E{str(line_no).zfill(6)}"
+    put(187, tail)
+    return "".join(line)
 
 
 def csv_to_ssim(csv_text: str) -> str:
@@ -294,31 +411,62 @@ def csv_to_ssim(csv_text: str) -> str:
     if df.empty:
         return ""
 
-    # Basic header (type 1 + type 2 minimal)
-    # Derive min/max dates if possible
-    starts = [parse_csv_date_to_ssim(str(x)) for x in df.get("Start", [])]
-    ends = [parse_csv_date_to_ssim(str(x)) for x in df.get("End", [])]
-    starts = [x for x in starts if x]
-    ends = [x for x in ends if x]
-
-    start_min = min(starts) if starts else ""
-    end_max = max(ends) if ends else ""
-
-    carrier = str(df.iloc[0].get("Carrier", "")).strip()[
-        :2] if "Carrier" in df.columns else "  "
     today = datetime.now().strftime("%d%b%y").upper()
 
-    rec1 = pad("1AIRLINE STANDARD SCHEDULE DATA SET", 200)
-    # A lightweight type-2 header (not full SSIM spec, but works for many parsers)
-    # Keep positions loose; pad to 200
-    rec2 = pad(
-        f"2U{carrier}      W25 {start_min}{end_max}{today}                                    PCreated", 200)
+    # Keep carrier order by first appearance
+    carriers = []
+    for value in df.get("Carrier", []):
+        code = str(value).strip()[:2]
+        if code and code not in carriers:
+            carriers.append(code)
 
-    lines = [rec1, rec2]
-    seq = 1
-    for _, row in df.iterrows():
-        lines.append(csv_row_to_ssim_type3(row, seq))
-        seq += 1
+    if not carriers:
+        carriers = ["  "]
+
+    lines = []
+    line_no = 1
+    lines.append(_build_type1(line_no))
+    line_no += 1
+
+    # 4 zero lines after type 1
+    lines.extend([_zero_line() for _ in range(4)])
+
+    for carrier in carriers:
+        subset = df[df.get("Carrier", "").astype(
+            str).str.strip().str[:2] == carrier]
+
+        # Derive min/max dates for this carrier block
+        starts = [parse_csv_date_to_ssim(str(x))
+                  for x in subset.get("Start", [])]
+        ends = [parse_csv_date_to_ssim(str(x)) for x in subset.get("End", [])]
+        starts = [x for x in starts if x]
+        ends = [x for x in ends if x]
+        start_min = min(starts) if starts else ""
+        end_max = max(ends) if ends else ""
+
+        lines.append(_build_type2(carrier, start_min, end_max, today, line_no))
+        line_no += 1
+
+        # 4 zero lines after type 2
+        lines.extend([_zero_line() for _ in range(4)])
+
+        last_type3 = line_no
+        for _, row in subset.iterrows():
+            lines.append(csv_row_to_ssim_type3(row, line_no))
+            last_type3 = line_no
+            line_no += 1
+
+        # 2 zero lines before type 5
+        lines.extend([_zero_line() for _ in range(2)])
+
+        lines.append(_build_type5(carrier, last_type3, line_no))
+        line_no += 1
+
+        # 4 zero lines after type 5
+        lines.extend([_zero_line() for _ in range(4)])
+
+    # Sample file ends with extra zero padding
+    lines.extend([_zero_line() for _ in range(10)])
 
     return "\n".join(lines) + "\n"
 
@@ -356,7 +504,8 @@ with tab2:
         csv_text = read_text_best_effort(up2.getvalue())
         ssim_out = csv_to_ssim(csv_text)
 
-        st.text_area("ตัวอย่างผลลัพธ์ SSIM", value=ssim_out[:5000], height=260)
+        st.text_area("ตัวอย่างผลลัพธ์ SSIM",
+                     value=ssim_out[:25000], height=260)
         st.download_button(
             "ดาวน์โหลด SSIM",
             data=ssim_out.encode("utf-8"),
