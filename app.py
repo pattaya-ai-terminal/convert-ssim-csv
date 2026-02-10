@@ -381,7 +381,7 @@ def _build_type2(carrier: str, start: str, end: str, issue: str, line_no: int) -
     put(0, "2")
     put(1, "U")
     put(2, pad(carrier, 2))
-    put(10, "W25")
+    put(10, "") # เดิมเป็น 'w25'
     put(14, pad(start, 7))
     put(21, pad(end, 7))
     put(28, pad(issue, 7))
